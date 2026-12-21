@@ -5,7 +5,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { createCircleSchema, type CreateCircleInput } from "@/types/schemas";
 import { Input } from "@/components/ui/Input";
 import { Button } from "@/components/ui/Button";
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useMemo } from "react";
 import { useRouter } from "next/navigation";
 import { useFormPersistence } from "@/hooks/useFormPersistence";
 import styles from "./CreateCircleWizard.module.css";
@@ -21,6 +21,14 @@ const STEP_FIELDS: Record<number, (keyof CreateCircleInput)[]> = {
   2: ["contributionAmount", "contributionCurrency", "cycleFrequency", "payoutMethod", "gracePeriodHours"],
   3: [],
 };
+
+// Step 1 fields when the circle is private — the passcode is required.
+const PRIVATE_STEP1_FIELDS: (keyof CreateCircleInput)[] = [
+  "name",
+  "circleType",
+  "maxMembers",
+  "passcode",
+];
 
 export function CreateCircleWizard() {
   const router = useRouter();
@@ -48,8 +56,12 @@ export function CreateCircleWizard() {
     handleSubmit,
     trigger,
     getValues,
+    watch,
     formState: { errors },
   } = form;
+
+  const circleType = watch("circleType");
+  const isPrivate = circleType === "private";
 
   // Persist wizard state to sessionStorage across refreshes. Restoration is
   // deferred (autoRestore: false) so we can prompt the user to continue or
@@ -76,10 +88,11 @@ export function CreateCircleWizard() {
 
   /** Validate current step's fields then advance. */
   const goNext = useCallback(async () => {
-    const fields = STEP_FIELDS[step];
+    const fields =
+      step === 1 && isPrivate ? PRIVATE_STEP1_FIELDS : STEP_FIELDS[step];
     const valid = fields.length === 0 || (await trigger(fields));
     if (valid) setStep((s) => Math.min(s + 1, TOTAL_STEPS));
-  }, [step, trigger]);
+  }, [step, trigger, isPrivate]);
 
   const goBack = useCallback(() => {
     setStep((s) => Math.max(s - 1, 1));
@@ -97,10 +110,15 @@ export function CreateCircleWizard() {
     setLoading(true);
     setSubmitError(null);
     try {
+      // Only send the passcode for private circles; never include it for public ones.
+      const payload: CreateCircleInput = { ...data };
+      if (payload.circleType !== "private") {
+        delete payload.passcode;
+      }
       const res = await fetch("/api/circles", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data),
+        body: JSON.stringify(payload),
       });
       const json = await res.json();
       if (!json.success) throw new Error(json.error);
@@ -122,6 +140,10 @@ export function CreateCircleWizard() {
   };
 
   const values = getValues();
+  const reviewValues = useMemo(
+    () => ({ ...values, circleType: values.circleType ?? circleType }),
+    [values, circleType]
+  );
 
   return (
     <div className={styles.wizard} aria-label="Create a new savings circle">
@@ -205,9 +227,22 @@ export function CreateCircleWizard() {
               {...register("circleType")}
             >
               <option value="public">Public — anyone can discover and join</option>
-              <option value="private">Private — invite link only</option>
+              <option value="private">Private — passcode or invite link required</option>
             </select>
           </div>
+
+          {isPrivate && (
+            <Input
+              label="Passcode"
+              type="password"
+              placeholder="Choose a passcode"
+              autoComplete="new-password"
+              error={errors.passcode?.message}
+              required
+              hint="Members need this passcode (or an invite link) to join. It is stored hashed."
+              {...register("passcode")}
+            />
+          )}
 
           <Input
             label="Number of Members"
@@ -321,9 +356,17 @@ export function CreateCircleWizard() {
             <div className={styles.reviewRow}>
               <dt className={styles.reviewLabel}>Type</dt>
               <dd className={styles.reviewValue} style={{ textTransform: "capitalize" }}>
-                {values.circleType || "—"}
+                {reviewValues.circleType || "—"}
               </dd>
             </div>
+            {reviewValues.circleType === "private" && (
+              <div className={styles.reviewRow}>
+                <dt className={styles.reviewLabel}>Passcode</dt>
+                <dd className={styles.reviewValue}>
+                  {values.passcode ? "••••••••" : "Not set"}
+                </dd>
+              </div>
+            )}
             <div className={styles.reviewRow}>
               <dt className={styles.reviewLabel}>Max Members</dt>
               <dd className={styles.reviewValue}>{values.maxMembers ?? "—"}</dd>

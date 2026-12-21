@@ -11,7 +11,17 @@
  * Generate both with:
  *   node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
  */
-import { createCipheriv, createDecipheriv, createHmac, randomBytes, timingSafeEqual } from "crypto";
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHmac,
+  randomBytes,
+  scrypt as scryptCallback,
+  timingSafeEqual,
+} from "crypto";
+import { promisify } from "util";
+
+const scrypt = promisify(scryptCallback);
 
 const ALGORITHM = "aes-256-gcm";
 const IV_BYTES = 12; // 96-bit IV recommended for GCM
@@ -28,11 +38,6 @@ export class PiiDecryptionError extends Error {
     this.name = "PiiDecryptionError";
   }
 }
-
-const ALGORITHM = "aes-256-gcm";
-const IV_BYTES = 12; // 96-bit IV recommended for GCM
-const TAG_BYTES = 16;
-const ENCODING = "base64url" as const;
 
 function getEncryptionKey(): Buffer {
   const hex = process.env.PII_ENCRYPTION_KEY;
@@ -109,4 +114,48 @@ export function hmacIndexEquals(a: string, b: string): boolean {
   const bufB = Buffer.from(b);
   if (bufA.length !== bufB.length) return false;
   return timingSafeEqual(bufA, bufB);
+}
+
+// ---------------------------------------------------------------------------
+// Passcode hashing (private circles — Issue #562)
+// ---------------------------------------------------------------------------
+
+const PASSCODE_SALT_BYTES = 16;
+const PASSCODE_KEY_BYTES = 32;
+const PASSCODE_SCRYPT_PARAMS = { N: 16384, r: 8, p: 1 } as const;
+const PASSCODE_HASH_PREFIX = "scrypt";
+
+/**
+ * Hash a circle passcode with scrypt using a fresh per-circle random salt.
+ * Returns a self-describing string: "scrypt$<salt>$<hash>" (base64url parts).
+ * Never store the plaintext passcode.
+ */
+export async function hashPasscode(passcode: string): Promise<string> {
+  if (!passcode) throw new Error("Passcode must not be empty");
+  const salt = randomBytes(PASSCODE_SALT_BYTES);
+  const derived = (await scrypt(passcode, salt, PASSCODE_KEY_BYTES, PASSCODE_SCRYPT_PARAMS)) as Buffer;
+  return [PASSCODE_HASH_PREFIX, salt.toString(ENCODING), derived.toString(ENCODING)].join("$");
+}
+
+/**
+ * Verify a plaintext passcode against a stored hash produced by `hashPasscode()`.
+ * Uses a constant-time comparison; returns false for malformed hashes.
+ */
+export async function verifyPasscode(passcode: string, storedHash: string): Promise<boolean> {
+  if (!passcode || !storedHash) return false;
+  const parts = storedHash.split("$");
+  if (parts.length !== 3 || parts[0] !== PASSCODE_HASH_PREFIX) return false;
+  const [, saltB64, hashB64] = parts;
+  let salt: Buffer;
+  let expected: Buffer;
+  try {
+    salt = Buffer.from(saltB64, ENCODING);
+    expected = Buffer.from(hashB64, ENCODING);
+  } catch {
+    return false;
+  }
+  if (salt.length === 0 || expected.length === 0) return false;
+  const derived = (await scrypt(passcode, salt, expected.length, PASSCODE_SCRYPT_PARAMS)) as Buffer;
+  if (derived.length !== expected.length) return false;
+  return timingSafeEqual(derived, expected);
 }

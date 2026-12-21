@@ -4,10 +4,37 @@ import { randomUUID } from "crypto";
 import { sendUsdcPayment } from "@/lib/stellar";
 import type { EarlyExitRequest } from "@/types";
 import { promoteNextWaitlistMember } from "./waitlist.service";
+import { createNotification } from "./notification.service";
+
+const DEFAULT_PENALTY_PERCENT = 10;
+const EARLY_EXIT_EXPIRY_HOURS = 48;
 
 /** Calculate early-exit penalty as % of remaining (total) contributions. */
 export function calculateEarlyExitPenalty(totalContributedUsdc: number, penaltyPercent: number): number {
   return (totalContributedUsdc * penaltyPercent) / 100;
+}
+
+async function notifyCircleAdmins(
+  circleId: string,
+  title: string,
+  message: string,
+  metadata: Record<string, unknown>
+): Promise<void> {
+  const { rows: admins } = await query<{ user_id: string }>(
+    `SELECT user_id FROM members WHERE circle_id = $1 AND role = 'admin' AND status = 'active'`,
+    [circleId]
+  );
+  for (const admin of admins) {
+    await createNotification({
+      userId: admin.user_id,
+      type: "early_exit_request",
+      title,
+      message,
+      metadata,
+    }).catch((err) =>
+      console.error(`[early-exit] Failed to notify admin ${admin.user_id}:`, err)
+    );
+  }
 }
 
 export async function requestEarlyExit(
@@ -51,14 +78,15 @@ export async function requestEarlyExit(
       [randomUUID(), circleId, member.id, userId, penaltyPercent, penaltyUsdc.toFixed(7), refundUsdc.toFixed(7)]
     );
 
-    // Record penalty in penalties table
-    await q(
-      `INSERT INTO penalties (id, circle_id, member_id, cycle_number, amount_usdc, created_at)
-       VALUES ($1, $2, $3, $4, $5, NOW())`,
-      [randomUUID(), circleId, member.id, 0, penaltyUsdc.toFixed(7)]
-    );
-
     return rows[0];
+  }).then(async (request) => {
+    await notifyCircleAdmins(
+      circleId,
+      "Early exit request pending approval",
+      "A member has requested an early exit. Please review and approve or deny the request.",
+      { exitRequestId: request.id, circleId, memberId: request.memberId }
+    );
+    return request;
   });
 }
 
@@ -93,6 +121,12 @@ export async function approveEarlyExit(exitRequestId: string): Promise<EarlyExit
     await q(
       `UPDATE early_exit_requests SET status = 'approved', processed_at = NOW() WHERE id = $1`,
       [exitRequestId]
+    );
+    // Record penalty in penalties table upon approval
+    await q(
+      `INSERT INTO penalties (id, circle_id, member_id, cycle_number, amount_usdc, created_at)
+       VALUES ($1, $2, $3, $4, $5, NOW())`,
+      [randomUUID(), req.circleId, req.memberId, 0, req.penaltyUsdc]
     );
     const { rows: remaining } = await q<{ id: string }>(
       `SELECT id FROM members WHERE circle_id = $1 AND status = 'active' ORDER BY position ASC`,
@@ -132,7 +166,64 @@ export async function rejectEarlyExit(exitRequestId: string): Promise<EarlyExitR
     [exitRequestId]
   );
   if (!rows[0]) throw new Error("Exit request not found or already processed");
+
+  // Ensure the member remains active after a denial
+  await query(
+    `UPDATE members SET status = 'active' WHERE id = $1 AND status <> 'active'`,
+    [rows[0].memberId]
+  );
+
   return rows[0];
+}
+
+export async function cancelEarlyExit(
+  exitRequestId: string,
+  userId: string
+): Promise<EarlyExitRequest> {
+  const { rows } = await query<EarlyExitRequest>(
+    `UPDATE early_exit_requests
+       SET status = 'cancelled', processed_at = NOW()
+     WHERE id = $1 AND user_id = $2 AND status = 'pending'
+     RETURNING
+       id, circle_id as "circleId", member_id as "memberId", user_id as "userId",
+       penalty_percent as "penaltyPercent", penalty_usdc as "penaltyUsdc",
+       refund_usdc as "refundUsdc", status,
+       created_at as "createdAt", processed_at as "processedAt"`,
+    [exitRequestId, userId]
+  );
+  if (!rows[0]) throw new Error("Exit request not found, not pending, or not owned by user");
+  return rows[0];
+}
+
+export async function getPendingEarlyExits(circleId: string): Promise<EarlyExitRequest[]> {
+  const { rows } = await query<EarlyExitRequest>(
+    `SELECT
+       id, circle_id as "circleId", member_id as "memberId", user_id as "userId",
+       penalty_percent as "penaltyPercent", penalty_usdc as "penaltyUsdc",
+       refund_usdc as "refundUsdc", status,
+       created_at as "createdAt", processed_at as "processedAt"
+     FROM early_exit_requests
+     WHERE circle_id = $1 AND status = 'pending'
+     ORDER BY created_at ASC`,
+    [circleId]
+  );
+  return rows;
+}
+
+/** Auto-cancel pending early exit requests older than 48 hours. */
+export async function expireStaleEarlyExitRequests(): Promise<number> {
+  const { rows } = await query<{ id: string }>(
+    `UPDATE early_exit_requests
+       SET status = 'cancelled', processed_at = NOW()
+     WHERE status = 'pending'
+       AND created_at < NOW() - ($1 || ' hours')::interval
+     RETURNING id`,
+    [EARLY_EXIT_EXPIRY_HOURS]
+  );
+  if (rows.length > 0) {
+    logger.info(`[early-exit] Auto-cancelled ${rows.length} expired early exit request(s)`);
+  }
+  return rows.length;
 }
 
 export async function getEarlyExitsByCircle(circleId: string): Promise<EarlyExitRequest[]> {

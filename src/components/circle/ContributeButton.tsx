@@ -16,7 +16,12 @@ interface Props {
   currentCycle: number;
   /** Optimistic: initial contribution count shown before the first API round-trip. */
   initialContributionCount?: number;
+  /** Outstanding balance (NGN) from a previous partial contribution in this cycle. */
+  remainingBalanceNgn?: number;
 }
+
+/** Minimum partial contribution as a fraction of the full cycle amount. */
+const MIN_PARTIAL_RATIO = 0.2;
 
 /**
  * Contribution states:
@@ -37,8 +42,26 @@ export function ContributeButton({
   cycleFrequency,
   currentCycle,
   initialContributionCount = 0,
+  remainingBalanceNgn = 0,
 }: Props) {
   const [state, setState] = useState<ContribState>("idle");
+  // Partial contribution amount entered by the member (NGN). Empty string = full amount.
+  const [partialAmount, setPartialAmount] = useState<string>("");
+  const [partialError, setPartialError] = useState<string | null>(null);
+  // Balance tracked locally so it updates after a partial payment is accepted.
+  const [balanceDueNgn, setBalanceDueNgn] = useState<number>(remainingBalanceNgn);
+  useEffect(() => {
+    setBalanceDueNgn(remainingBalanceNgn);
+  }, [remainingBalanceNgn]);
+
+  const minPartialNgn = Math.ceil(amountNgn * MIN_PARTIAL_RATIO);
+  const parsedPartial = partialAmount.trim() === "" ? null : Number(partialAmount);
+  const effectiveAmountNgn =
+    parsedPartial !== null && Number.isFinite(parsedPartial) && parsedPartial > 0
+      ? parsedPartial
+      : amountNgn;
+  const isPartial = effectiveAmountNgn < amountNgn;
+  const newBalanceAfterPayment = Math.max(0, amountNgn - effectiveAmountNgn);
   // Optimistic contribution count — incremented immediately on confirm click,
   // rolled back to `previousCount` if the API returns an error.
   const [contributionCount, setContributionCount] = useState(initialContributionCount);
@@ -106,7 +129,7 @@ export function ContributeButton({
     [amountNgn, toast]
   );
 
-  const usdcEquivalent = rate ? (amountNgn / rate).toFixed(4) : null;
+  const usdcEquivalent = rate ? (effectiveAmountNgn / rate).toFixed(4) : null;
   const feeEstimate = networkFee
     ? `${networkFee.priorityFee} stroops (${(networkFee.priorityFee / 1e7).toFixed(7)} XLM)`
     : "Fetching current Stellar fee…";
@@ -154,16 +177,42 @@ export function ContributeButton({
         try {
           const res = await fetch(`/api/circles/${circleId}/contribute`, {
             method: "POST",
-            headers: { "Idempotency-Key": idempotencyKey },
+            headers: {
+              "Idempotency-Key": idempotencyKey,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(
+              isPartial
+                ? { amountNgn: effectiveAmountNgn, isPartial: true }
+                : {}
+            ),
           });
           const json = await res.json();
 
           if (!json.success) throw new Error(json.error);
 
           try {
-            track("contribution_made", { circleId, amountNgn });
+            track("contribution_made", {
+              circleId,
+              amountNgn: effectiveAmountNgn,
+              isPartial,
+            });
           } catch {
             /* analytics failure must never block the UX */
+          }
+
+          if (isPartial) {
+            const serverBalance =
+              typeof json.data?.remainingBalanceNgn === "number"
+                ? json.data.remainingBalanceNgn
+                : newBalanceAfterPayment;
+            setBalanceDueNgn(serverBalance);
+            if (serverBalance > 0) {
+              toast(
+                `Partial contribution received. ₦${serverBalance.toLocaleString("en-NG")} balance due.`,
+                "info"
+              );
+            }
           }
 
           if (!mountedRef.current) return;
@@ -198,7 +247,35 @@ export function ContributeButton({
       }
     );
 
-  const handleConfirm = () => guardedSubmit();
+  const validatePartial = (): boolean => {
+    if (parsedPartial === null) {
+      setPartialError(null);
+      return true;
+    }
+    if (!Number.isFinite(parsedPartial) || parsedPartial <= 0) {
+      setPartialError("Enter a valid amount.");
+      return false;
+    }
+    if (parsedPartial > amountNgn) {
+      setPartialError(
+        `Amount cannot exceed the full contribution of ₦${amountNgn.toLocaleString("en-NG")}.`
+      );
+      return false;
+    }
+    if (parsedPartial < minPartialNgn) {
+      setPartialError(
+        `Minimum partial contribution is ₦${minPartialNgn.toLocaleString("en-NG")} (20% of the full amount).`
+      );
+      return false;
+    }
+    setPartialError(null);
+    return true;
+  };
+
+  const handleConfirm = () => {
+    if (!validatePartial()) return;
+    guardedSubmit();
+  };
 
   const handleProceedWithFee = () => {
     if (!feeInfo) return;
@@ -275,6 +352,18 @@ export function ContributeButton({
         ) : null}
       </div>
 
+      {/* Remaining balance from a prior partial contribution */}
+      {balanceDueNgn > 0 && (
+        <p
+          className={styles.contribCount}
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+        >
+          Remaining balance: ₦{balanceDueNgn.toLocaleString("en-NG")}
+        </p>
+      )}
+
       {/* Optimistic contribution count — increments immediately on submit */}
       {contributionCount > 0 && (
         <p
@@ -329,6 +418,76 @@ export function ContributeButton({
                 <dt>Amount</dt>
                 <dd>₦{amountNgn.toLocaleString("en-NG")}</dd>
               </div>
+              {balanceDueNgn > 0 && (
+                <div className={styles.row}>
+                  <dt>Remaining Balance</dt>
+                  <dd>₦{balanceDueNgn.toLocaleString("en-NG")}</dd>
+                </div>
+              )}
+              <div className={styles.row}>
+                <dt>Pay Now</dt>
+                <dd>
+                  <label htmlFor="partial-amount" className="sr-only">
+                    Contribution amount in Naira
+                  </label>
+                  <input
+                    id="partial-amount"
+                    type="number"
+                    inputMode="numeric"
+                    min={minPartialNgn}
+                    max={amountNgn}
+                    step={1}
+                    value={partialAmount}
+                    placeholder={String(amountNgn)}
+                    onChange={(e) => {
+                      setPartialAmount(e.target.value);
+                      setPartialError(null);
+                    }}
+                    disabled={isSubmitting}
+                    aria-invalid={partialError ? true : undefined}
+                    aria-describedby={partialError ? "partial-amount-error" : undefined}
+                    style={{
+                      width: "100%",
+                      padding: "0.4rem 0.5rem",
+                      borderRadius: "0.375rem",
+                      border: "1px solid var(--color-border, #d1d5db)",
+                      background: "transparent",
+                      color: "inherit",
+                    }}
+                  />
+                  <span
+                    style={{
+                      display: "block",
+                      color: "var(--color-text-muted)",
+                      fontSize: "0.8rem",
+                      marginTop: "0.25rem",
+                    }}
+                  >
+                    Leave blank to pay the full amount. Minimum partial payment:
+                    ₦{minPartialNgn.toLocaleString("en-NG")} (20%).
+                  </span>
+                  {partialError && (
+                    <span
+                      id="partial-amount-error"
+                      role="alert"
+                      style={{
+                        display: "block",
+                        color: "var(--color-danger, #dc2626)",
+                        fontSize: "0.8rem",
+                        marginTop: "0.25rem",
+                      }}
+                    >
+                      {partialError}
+                    </span>
+                  )}
+                </dd>
+              </div>
+              {isPartial && (
+                <div className={styles.row}>
+                  <dt>Balance After Payment</dt>
+                  <dd>₦{newBalanceAfterPayment.toLocaleString("en-NG")}</dd>
+                </div>
+              )}
               <div className={styles.row}>
                 <dt>≈ USDC</dt>
                 <dd>
@@ -407,7 +566,11 @@ export function ContributeButton({
                 loading={isSubmitting}
                 aria-busy={isSubmitting}
               >
-                {isSubmitting ? "Processing…" : "Confirm Payment"}
+                {isSubmitting
+                  ? "Processing…"
+                  : isPartial
+                    ? `Pay ₦${effectiveAmountNgn.toLocaleString("en-NG")} Now`
+                    : "Confirm Payment"}
               </Button>
             </div>
           </div>

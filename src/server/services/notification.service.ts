@@ -508,3 +508,198 @@ export async function notifyWaitlistSpotOpened(
     logger.error(`Failed to send waitlist notification to ${userId}:`, error);
   }
 }
+
+/**
+ * Notify circle admins that a member has submitted an early exit request
+ * that requires their approval.
+ */
+export async function notifyAdminOfEarlyExitRequest(
+  adminUserIds: string[],
+  memberName: string,
+  circleName: string,
+  expiresAt: Date
+): Promise<void> {
+  const notifications = adminUserIds.map(async (adminUserId) => {
+    const userDetails = await getUserDetails(adminUserId);
+    if (!userDetails) return;
+
+    const expiresLabel = expiresAt.toISOString();
+
+    if (userDetails.smsNotificationsEnabled && userDetails.phone) {
+      try {
+        const message = `Ajosave: ${memberName} requested an early exit from "${circleName}". Review the request before ${expiresLabel}.`;
+        await sendSms(userDetails.phone, message);
+      } catch (error) {
+        logger.error(`Failed to send early exit request SMS to admin ${adminUserId}:`, error);
+      }
+    }
+
+    if (userDetails.emailNotificationsEnabled && userDetails.email) {
+      try {
+        await sendContributionReminderEmail(
+          userDetails.email,
+          userDetails.displayName,
+          circleName,
+          "early exit request",
+          "USDC",
+          expiresAt,
+          adminUserId
+        );
+      } catch (error) {
+        logger.error(`Failed to send early exit request email to admin ${adminUserId}:`, error);
+      }
+    }
+  });
+
+  await Promise.allSettled(notifications);
+}
+
+/**
+ * Notify a member that their early exit request was approved and the exit
+ * (including any penalty) has been processed.
+ */
+export async function notifyEarlyExitApproved(
+  userId: string,
+  circleName: string,
+  penaltyAmount: string | null
+): Promise<void> {
+  const userDetails = await getUserDetails(userId);
+  if (!userDetails) return;
+
+  if (userDetails.smsNotificationsEnabled && userDetails.phone) {
+    try {
+      const message = penaltyAmount
+        ? `Ajosave: Your early exit from "${circleName}" was approved. A penalty of ${penaltyAmount} USDC was applied.`
+        : `Ajosave: Your early exit from "${circleName}" was approved.`;
+      await sendSms(userDetails.phone, message);
+    } catch (error) {
+      logger.error(`Failed to send early exit approved SMS to ${userId}:`, error);
+    }
+  }
+
+  if (userDetails.emailNotificationsEnabled && userDetails.email) {
+    try {
+      await sendContributionReceivedEmail(
+        userDetails.email,
+        userDetails.displayName,
+        circleName,
+        penaltyAmount ? `${penaltyAmount} (penalty)` : "0",
+        0,
+        userId
+      );
+    } catch (error) {
+      logger.error(`Failed to send early exit approved email to ${userId}:`, error);
+    }
+  }
+}
+
+/**
+ * Notify a member that their early exit request was denied and they remain
+ * an active member of the circle.
+ */
+export async function notifyEarlyExitDenied(
+  userId: string,
+  circleName: string
+): Promise<void> {
+  const userDetails = await getUserDetails(userId);
+  if (!userDetails) return;
+
+  if (userDetails.smsNotificationsEnabled && userDetails.phone) {
+    try {
+      const message = `Ajosave: Your early exit request for "${circleName}" was denied. You remain an active member.`;
+      await sendSms(userDetails.phone, message);
+    } catch (error) {
+      logger.error(`Failed to send early exit denied SMS to ${userId}:`, error);
+    }
+  }
+
+  if (userDetails.emailNotificationsEnabled && userDetails.email) {
+    try {
+      await sendJoinRequestRejectedEmail(
+        userDetails.email,
+        userDetails.displayName,
+        circleName,
+        userId
+      );
+    } catch (error) {
+      logger.error(`Failed to send early exit denied email to ${userId}:`, error);
+    }
+  }
+}
+
+/**
+ * Notify a member that their pending early exit request was cancelled.
+ * `expired` distinguishes an automatic 48h expiry from a member-initiated cancel.
+ */
+export async function notifyEarlyExitCancelled(
+  userId: string,
+  circleName: string,
+  expired: boolean = false
+): Promise<void> {
+  const userDetails = await getUserDetails(userId);
+  if (!userDetails) return;
+
+  if (userDetails.smsNotificationsEnabled && userDetails.phone) {
+    try {
+      const message = expired
+        ? `Ajosave: Your early exit request for "${circleName}" expired after 48 hours and was cancelled.`
+        : `Ajosave: Your early exit request for "${circleName}" was cancelled.`;
+      await sendSms(userDetails.phone, message);
+    } catch (error) {
+      logger.error(`Failed to send early exit cancelled SMS to ${userId}:`, error);
+    }
+  }
+
+  if (userDetails.emailNotificationsEnabled && userDetails.email) {
+    try {
+      await sendCircleCancelledEmail(
+        userDetails.email,
+        userDetails.displayName,
+        circleName,
+        null,
+        userId
+      );
+    } catch (error) {
+      logger.error(`Failed to send early exit cancelled email to ${userId}:`, error);
+    }
+  }
+}
+
+/**
+ * Notify a member that a partial contribution left an outstanding balance
+ * that is now due.
+ */
+export async function notifyPartialContributionBalanceDue(
+  userId: string,
+  circleName: string,
+  balanceAmount: string,
+  dueDate?: Date
+): Promise<void> {
+  const userDetails = await getUserDetails(userId);
+  if (!userDetails) return;
+
+  if (userDetails.smsNotificationsEnabled && userDetails.phone) {
+    try {
+      const message = `Ajosave: You have an outstanding balance of ${balanceAmount} USDC in "${circleName}". Please complete your contribution.`;
+      await sendSms(userDetails.phone, message);
+    } catch (error) {
+      logger.error(`Failed to send partial balance due SMS to ${userId}:`, error);
+    }
+  }
+
+  if (userDetails.emailNotificationsEnabled && userDetails.email) {
+    try {
+      await sendContributionReminderEmail(
+        userDetails.email,
+        userDetails.displayName,
+        circleName,
+        balanceAmount,
+        "USDC",
+        dueDate ?? new Date(),
+        userId
+      );
+    } catch (error) {
+      logger.error(`Failed to send partial balance due email to ${userId}:`, error);
+    }
+  }
+}

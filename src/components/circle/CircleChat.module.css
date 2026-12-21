@@ -304,6 +304,19 @@
   font-variant-numeric: tabular-nums;
 }
 
+.reactionBtn:focus-visible,
+.emojiPickerBtn:focus-visible,
+.threadBtn:focus-visible,
+.threadClose:focus-visible {
+  outline: 2px solid var(--color-brand-primary);
+  outline-offset: 2px;
+}
+
+.reactionBtn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 /* Emoji picker (always-visible mini palette) */
 .emojiPicker {
   display: flex;
@@ -361,6 +374,11 @@
   background: color-mix(in srgb, var(--color-brand-primary) 8%, transparent);
 }
 
+.threadBtnActive {
+  color: var(--color-brand-primary);
+  font-weight: var(--font-semibold);
+}
+
 /* ── Thread side-panel ───────────────────────────────────────────────────── */
 .threadPanel {
   flex: 0 0 40%;
@@ -375,6 +393,35 @@
   background: var(--color-bg-elevated);
   max-height: 600px;
   overflow: hidden;
+  position: sticky;
+  top: var(--space-4);
+}
+
+/* Nested replies inside the thread panel */
+.threadReply {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  margin-left: var(--space-3);
+  border-left: 2px solid color-mix(in srgb, var(--color-brand-primary) 40%, var(--color-border));
+}
+
+.threadReplySelf {
+  margin-left: var(--space-6);
+  background: color-mix(in srgb, var(--color-brand-primary) 8%, var(--color-bg-surface));
+  border-color: color-mix(in srgb, var(--color-brand-primary) 30%, var(--color-border));
+}
+
+.threadReply .reactionBar {
+  margin-top: 2px;
+}
+
+.threadReply .emojiPicker {
+  opacity: 1;
 }
 
 .threadHeader {
@@ -452,6 +499,15 @@
     max-width: none;
     width: 100%;
     max-height: 400px;
+    position: static;
+  }
+
+  .threadReply {
+    margin-left: var(--space-2);
+  }
+
+  .threadReplySelf {
+    margin-left: var(--space-4);
   }
 
   .emojiPicker {

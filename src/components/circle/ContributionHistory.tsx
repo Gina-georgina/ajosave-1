@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { formatDate } from "@/lib/date-formatting";
 import { useLocale } from "next-intl";
 import styles from "./PayoutHistory.module.css";
@@ -15,10 +15,13 @@ const PAGE_SIZE = 20;
 
 export function ContributionHistory({ circleId, initialData }: Props) {
   const locale = useLocale();
-  const [rows, setRows] = useState<ContributionRow[] | null>(initialData?.data ?? null);
-  const [page, setPage] = useState(1);
+  const [rows, setRows] = useState<ContributionRow[]>(initialData?.data ?? []);
   const [total, setTotal] = useState<number | null>(initialData?.total ?? null);
   const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(!initialData);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
 
   // Track whether we've done the initial fetch when no initialData provided.
   const didInitialFetch = useRef(false);
@@ -111,20 +114,44 @@ export function ContributionHistory({ circleId, initialData }: Props) {
               <th>Cycle</th>
               <th>Member</th>
               <th>Amount (USDC)</th>
+              <th>Remaining Balance (USDC)</th>
               <th>Date</th>
               <th>Status</th>
             </tr>
           </thead>
           <tbody>
-            {rows.map((r) => (
-              <tr key={r.id}>
-                <td>{r.cycleNumber}</td>
-                <td>{r.memberName}</td>
-                <td>{parseFloat(r.amountUsdc).toFixed(2)}</td>
-                <td>{formatDate(new Date(r.createdAt), locale)}</td>
-                <td>{r.status}</td>
-              </tr>
-            ))}
+            {rows.map((r) => {
+              const isPartial = r.status === "PARTIAL";
+              const remaining =
+                r.remainingBalanceUsdc != null
+                  ? parseFloat(r.remainingBalanceUsdc)
+                  : null;
+              return (
+                <tr key={r.id}>
+                  <td>{r.cycleNumber}</td>
+                  <td>{r.memberName}</td>
+                  <td>{parseFloat(r.amountUsdc).toFixed(2)}</td>
+                  <td>
+                    {remaining != null && remaining > 0
+                      ? remaining.toFixed(2)
+                      : "—"}
+                  </td>
+                  <td>{formatDate(new Date(r.createdAt), locale)}</td>
+                  <td>
+                    {isPartial ? (
+                      <span
+                        className={styles.partialBadge}
+                        title="Partial contribution — remaining balance is due"
+                      >
+                        Partial
+                      </span>
+                    ) : (
+                      r.status
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>

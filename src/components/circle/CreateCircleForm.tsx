@@ -19,14 +19,18 @@ export function CreateCircleForm() {
 
   const form = useForm<CreateCircleInput>({
     resolver: zodResolver(createCircleSchema),
-    defaultValues: { cycleFrequency: "monthly" },
+    defaultValues: { cycleFrequency: "monthly", circleType: "public" },
   });
 
   const {
     register,
     handleSubmit,
+    watch,
     formState: { errors },
   } = form;
+
+  const circleType = watch("circleType");
+  const isPrivate = circleType === "private";
 
   // Persist form values to sessionStorage so they survive navigation / refresh.
   const { clearPersistedForm } = useFormPersistence(form, FORM_STORAGE_KEY);
@@ -114,6 +118,42 @@ export function CreateCircleForm() {
           </span>
         )}
       </div>
+
+      <div className="input-group">
+        <label className="input-label" htmlFor="circleType">
+          Circle Privacy
+          <span aria-hidden="true" style={{ color: "var(--color-error)", marginLeft: "0.25em" }}>
+            *
+          </span>
+        </label>
+        <select
+          id="circleType"
+          className="input"
+          aria-required="true"
+          {...register("circleType")}
+        >
+          <option value="public">Public — anyone can find and join</option>
+          <option value="private">Private — passcode required to join</option>
+        </select>
+        {errors.circleType?.message && (
+          <span className="input-error-msg" role="alert" aria-live="polite">
+            {errors.circleType.message}
+          </span>
+        )}
+      </div>
+
+      {isPrivate && (
+        <Input
+          label="Passcode"
+          type="password"
+          placeholder="Enter a passcode"
+          error={errors.passcode?.message}
+          required
+          hint="Members will need this passcode (or an invite link) to join"
+          autoComplete="new-password"
+          {...register("passcode")}
+        />
+      )}
 
       {error && (
         <p className={styles.error} role="alert" aria-live="assertive">

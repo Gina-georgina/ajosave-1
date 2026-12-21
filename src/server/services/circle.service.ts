@@ -1,9 +1,12 @@
 import logger from "@/lib/logger";
-import { randomUUID } from "crypto";
+import { randomUUID, randomBytes, scrypt as scryptCb, timingSafeEqual } from "crypto";
+import { promisify } from "util";
 import type { Circle, Member, CircleStatus, CircleFilters } from "@/types";
 import type { CreateCircleInput } from "@/types/schemas";
 import { transaction, query } from "@/lib/db";
 import { getFiatPerUsdc } from "@/lib/fx";
+
+const scrypt = promisify(scryptCb);
 
 // Use live FX feed for exchange rate conversions
 export const ngnToUsdc = async (ngn: number) => {
@@ -11,19 +14,122 @@ export const ngnToUsdc = async (ngn: number) => {
   return (ngn / ngnPerUsdc).toFixed(7);
 };
 
+// ─── Passcode hashing (scrypt, salted) ──────────────────────────────────────
+
+const PASSCODE_KEY_LEN = 64;
+
+/**
+ * Hash a circle passcode using scrypt with a random per-passcode salt.
+ * Returns a self-describing string: `scrypt$<saltHex>$<hashHex>`.
+ */
+export async function hashPasscode(passcode: string): Promise<string> {
+  const salt = randomBytes(16);
+  const derived = (await scrypt(passcode, salt, PASSCODE_KEY_LEN)) as Buffer;
+  return `scrypt$${salt.toString("hex")}$${derived.toString("hex")}`;
+}
+
+/**
+ * Verify a plaintext passcode against a stored scrypt hash.
+ * Uses a constant-time comparison to avoid timing side-channels.
+ */
+export async function verifyPasscode(passcode: string, storedHash: string): Promise<boolean> {
+  if (!storedHash) return false;
+  const parts = storedHash.split("$");
+  if (parts.length !== 3 || parts[0] !== "scrypt") return false;
+  const salt = Buffer.from(parts[1], "hex");
+  const expected = Buffer.from(parts[2], "hex");
+  if (salt.length === 0 || expected.length === 0) return false;
+  const derived = (await scrypt(passcode, salt, expected.length)) as Buffer;
+  if (derived.length !== expected.length) return false;
+  return timingSafeEqual(derived, expected);
+}
+
+// ─── Invite tokens ──────────────────────────────────────────────────────────
+
+const INVITE_TOKEN_TTL_DAYS = 7;
+
+function generateInviteToken(): string {
+  return randomBytes(32).toString("hex");
+}
+
+/**
+ * Create a fresh invite token for a private circle. Returns the plaintext
+ * token (to be shared with invitees) — only its hash is persisted.
+ */
+export async function createInviteToken(
+  circleId: string,
+  createdBy: string,
+  expiresInDays = INVITE_TOKEN_TTL_DAYS
+): Promise<{ token: string; expiresAt: Date }> {
+  const token = generateInviteToken();
+  const tokenHash = await hashPasscode(token);
+  const expiresAt = new Date();
+  expiresAt.setDate(expiresAt.getDate() + expiresInDays);
+
+  await query(
+    `INSERT INTO circle_invite_tokens (id, circle_id, token_hash, created_by, expires_at, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [randomUUID(), circleId, tokenHash, createdBy, expiresAt, new Date()]
+  );
+
+  return { token, expiresAt };
+}
+
+/**
+ * Validate an invite token for a circle. Returns true only if the token
+ * matches a stored hash for that circle, has not expired, and has not been
+ * used. Marks the token as used atomically on success.
+ */
+async function consumeInviteToken(
+  q: (sql: string, params?: unknown[]) => Promise<{ rowCount: number | null; rows: any[] }>,
+  circleId: string,
+  token: string
+): Promise<boolean> {
+  const result = await q(
+    `SELECT id, token_hash, expires_at, used_at
+     FROM circle_invite_tokens
+     WHERE circle_id = $1 AND used_at IS NULL
+     FOR UPDATE`,
+    [circleId]
+  );
+
+  const now = new Date();
+  for (const row of result.rows) {
+    if (row.expires_at && new Date(row.expires_at) < now) continue;
+    if (await verifyPasscode(token, row.token_hash)) {
+      await q(
+        `UPDATE circle_invite_tokens SET used_at = $1 WHERE id = $2`,
+        [now, row.id]
+      );
+      return true;
+    }
+  }
+  return false;
+}
+
 // ─── Database-backed circle store (all operations use PostgreSQL) ──────────
 
 export async function createCircle(creatorId: string, input: CreateCircleInput): Promise<Circle> {
   const id = randomUUID();
   const now = new Date();
+  const circleType: Circle["circleType"] = input.circleType === "private" ? "private" : "public";
+
+  if (circleType === "private" && !input.passcode) {
+    throw new Error("Private circles require a passcode");
+  }
+
+  const passcodeHash = input.passcode ? await hashPasscode(input.passcode) : null;
+  const contributionUsdc = await ngnToUsdc(input.contributionNgn);
+
   const circle: Circle = {
     id,
     name: input.name,
     creatorId,
-    contributionUsdc: ngnToUsdc(input.contributionNgn),
+    contributionUsdc,
     contributionNgn: input.contributionNgn,
     maxMembers: input.maxMembers,
     cycleFrequency: input.cycleFrequency,
+    circleType,
     status: "open",
     currentCycle: 0,
     createdAt: now,
@@ -33,9 +139,21 @@ export async function createCircle(creatorId: string, input: CreateCircleInput):
   // Write to database
   await transaction(async (q) => {
     await q(
-      `INSERT INTO circles (id, name, creator_id, contribution_usdc, contribution_ngn, max_members, cycle_frequency, status, current_cycle, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', 0, $8, $9)`,
-      [id, input.name, creatorId, circle.contributionUsdc, input.contributionNgn, input.maxMembers, input.cycleFrequency, now, now]
+      `INSERT INTO circles (id, name, creator_id, contribution_usdc, contribution_ngn, max_members, cycle_frequency, circle_type, passcode_hash, status, current_cycle, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'open', 0, $10, $11)`,
+      [
+        id,
+        input.name,
+        creatorId,
+        contributionUsdc,
+        input.contributionNgn,
+        input.maxMembers,
+        input.cycleFrequency,
+        circleType,
+        passcodeHash,
+        now,
+        now,
+      ]
     );
   });
 
@@ -121,6 +239,7 @@ export async function listOpenCircles(): Promise<Circle[]> {
             current_cycle, next_payout_at, created_at, updated_at
      FROM circles
      WHERE status = 'open' AND deleted_at IS NULL
+       AND (circle_type IS NULL OR circle_type = 'public')
      ORDER BY created_at DESC`
   );
   return result.rows.map((row) => ({
@@ -145,6 +264,9 @@ export async function listOpenCircles(): Promise<Circle[]> {
  *
  * All queries are executed against PostgreSQL directly. The database level
  * provides efficiency through indexes and efficient filtering.
+ *
+ * Private circles are hidden from the public browse list unless the requester
+ * is the circle creator or an active member.
  *
  * @param filters - Optional filter parameters. All fields are optional.
  * @returns Matching circles ordered by creation date descending.
@@ -185,6 +307,22 @@ export async function listCircles(filters: CircleFilters = {}): Promise<Circle[]
   if (filters.search) {
     conditions.push(`name ILIKE $${idx++}`);
     params.push(`%${filters.search}%`);
+  }
+
+  // Hide private circles from the public browse list unless the requester is
+  // the creator or an active member.
+  const requesterId = filters.requesterId;
+  if (requesterId) {
+    const requesterParam = idx++;
+    params.push(requesterId);
+    conditions.push(
+      `(circle_type IS NULL OR circle_type = 'public' OR creator_id = $${requesterParam} OR EXISTS (
+         SELECT 1 FROM members m
+         WHERE m.circle_id = circles.id AND m.user_id = $${requesterParam} AND m.status = 'active'
+       ))`
+    );
+  } else {
+    conditions.push(`(circle_type IS NULL OR circle_type = 'public')`);
   }
 
   const sql = `
@@ -281,17 +419,21 @@ export async function getCirclesByUser(userId: string): Promise<Circle[]> {
  * within a single serialisable unit — either all succeed or all are rolled
  * back, keeping the data consistent even under concurrent load.
  *
+ * For private circles, the caller must supply either the correct passcode or
+ * a valid, unused, unexpired invite token.
+ *
  * Edge cases handled:
  *  - Circle not found / already deleted
  *  - Circle is not in "open" status (active, completed, cancelled…)
  *  - Circle is full (concurrent joins for the last slot)
  *  - User is already a member (idempotency guard)
+ *  - Private circle joined without valid passcode / invite token
  *  - DB connectivity errors propagate to the caller unchanged
  */
 export async function joinCircle(
   circleId: string,
   userId: string,
-  _isInvited?: boolean
+  options?: { passcode?: string; inviteToken?: string; isInvited?: boolean }
 ): Promise<Member> {
   return await transaction(async (q) => {
     // Lock the circle row for the duration of this transaction so that
@@ -302,8 +444,11 @@ export async function joinCircle(
       max_members: number;
       current_cycle: number;
       cycle_frequency: string;
+      circle_type: string | null;
+      passcode_hash: string | null;
     }>(
-      `SELECT id, status, max_members, current_cycle, cycle_frequency
+      `SELECT id, status, max_members, current_cycle, cycle_frequency,
+              circle_type, passcode_hash
        FROM circles
        WHERE id = $1
        FOR UPDATE`,
@@ -318,6 +463,23 @@ export async function joinCircle(
 
     if (circle.status !== "open") {
       throw new Error(`Circle is not open for joining (status: ${circle.status})`);
+    }
+
+    // Private circles require a valid passcode or invite token.
+    if (circle.circle_type === "private") {
+      let authorized = false;
+
+      if (options?.inviteToken) {
+        authorized = await consumeInviteToken(q, circleId, options.inviteToken);
+      }
+
+      if (!authorized && options?.passcode && circle.passcode_hash) {
+        authorized = await verifyPasscode(options.passcode, circle.passcode_hash);
+      }
+
+      if (!authorized) {
+        throw new Error("Invalid passcode or invite token for private circle");
+      }
     }
 
     // Count existing active members within the same transaction to avoid

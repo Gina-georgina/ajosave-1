@@ -8,6 +8,7 @@ import type { CircleMessage, ReactionCount, ReactionEmoji } from "@/types";
 import { ALLOWED_REACTIONS } from "@/types";
 import { formatRelativeTime } from "@/lib/date-formatting";
 import { useLocale } from "next-intl";
+import { format } from "date-fns";
 import styles from "./CircleChat.module.css";
 
 interface CircleChatProps {
@@ -17,6 +18,12 @@ interface CircleChatProps {
 }
 
 const LIMIT = 50;
+
+// Minimum set of emoji options surfaced in the reaction picker (issue #564).
+const MIN_REACTION_OPTIONS = 5;
+const REACTION_OPTIONS: ReactionEmoji[] = Array.from(
+  new Set<ReactionEmoji>([...ALLOWED_REACTIONS, "👍", "❤️", "😂", "🎉", "😮"])
+).slice(0, Math.max(MIN_REACTION_OPTIONS, ALLOWED_REACTIONS.length));
 
 const fetchMessages = async (
   circleId: string,
@@ -117,9 +124,9 @@ function ReactionBar({ message, circleId, onUpdate }: ReactionBarProps) {
         </button>
       ))}
 
-      {/* Add-reaction picker (min 4 allowed emojis) */}
+      {/* Add-reaction picker (at least 5 emoji options) */}
       <div className={styles.emojiPicker} role="group" aria-label="Add reaction">
-        {ALLOWED_REACTIONS.map((emoji) => (
+        {REACTION_OPTIONS.map((emoji) => (
           <button
             key={emoji}
             className={styles.emojiPickerBtn}
@@ -158,13 +165,42 @@ function ThreadPanel({
   const [sendError, setSendError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  const { data: replies = [], isLoading } = useQuery<CircleMessage[]>({
+  const { data: queryReplies, isLoading } = useQuery<CircleMessage[]>({
     queryKey: QUERY_KEYS.circleThread(circleId, parentMessage.id),
     queryFn: () => fetchThread(circleId, parentMessage.id),
     // staleTime: 0 (STALE_TIMES.CHAT — issue #403)
     // Thread replies are real-time updated; always refetch on focus.
     staleTime: STALE_TIMES.CHAT,
   });
+
+  const [liveReplies, setLiveReplies] = useState<CircleMessage[]>([]);
+
+  useEffect(() => {
+    if (queryReplies) setLiveReplies(queryReplies);
+  }, [queryReplies]);
+
+  const replies = deduplicateById(liveReplies);
+
+  const handleThreadReply = useCallback((data: CircleMessage) => {
+    if (data.parentMessageId !== parentMessage.id) return;
+    setLiveReplies((prev) =>
+      prev.some((r) => r.id === data.id) ? prev : [...prev, data]
+    );
+  }, [parentMessage.id]);
+
+  useRealtimeUpdates({
+    circleId,
+    onChatMessage: handleThreadReply,
+  });
+
+  const handleReplyReactionUpdate = useCallback(
+    (messageId: string, reactions: ReactionCount[]) => {
+      setLiveReplies((prev) =>
+        prev.map((r) => (r.id === messageId ? { ...r, reactions } : r))
+      );
+    },
+    []
+  );
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -188,7 +224,12 @@ function ThreadPanel({
   };
 
   return (
-    <div className={styles.threadPanel} role="complementary" aria-label="Thread replies">
+    <div
+      id="thread-panel"
+      className={styles.threadPanel}
+      role="complementary"
+      aria-label="Thread replies"
+    >
       <div className={styles.threadHeader}>
         <h3 className={styles.threadTitle}>Thread</h3>
         <button
@@ -235,6 +276,11 @@ function ThreadPanel({
               </time>
             </header>
             <p className={styles.content}>{reply.content}</p>
+            <ReactionBar
+              message={reply}
+              circleId={circleId}
+              onUpdate={handleReplyReactionUpdate}
+            />
           </article>
         ))}
         <div ref={bottomRef} aria-hidden="true" />
@@ -328,6 +374,8 @@ export function CircleChat({
 
   const handleChatMessage = useCallback(
     (data: CircleMessage) => {
+      // Thread replies are rendered in the thread panel, not the main list.
+      if (data.parentMessageId) return;
       setExtraMessages((prev) => {
         const alreadyInBase = messages.some((m) => m.id === data.id);
         const alreadyInExtra = prev.some((m) => m.id === data.id);
@@ -338,7 +386,21 @@ export function CircleChat({
     [messages]
   );
 
-  useRealtimeUpdates({ circleId, onChatMessage: handleChatMessage });
+  const handleReactionEvent = useCallback(
+    (data: { messageId: string; reactions: ReactionCount[] }) => {
+      const updateInList = (list: CircleMessage[]) =>
+        list.map((m) => (m.id === data.messageId ? { ...m, reactions: data.reactions } : m));
+      setMessages((prev) => updateInList(prev));
+      setExtraMessages((prev) => updateInList(prev));
+    },
+    []
+  );
+
+  useRealtimeUpdates({
+    circleId,
+    onChatMessage: handleChatMessage,
+    onReactionUpdate: handleReactionEvent,
+  });
 
   const mutation = useMutation<CircleMessage, Error, string>({
     mutationFn: (content: string) => sendMessage(circleId, content),
@@ -404,6 +466,9 @@ export function CircleChat({
       list.map((m) => (m.id === messageId ? { ...m, reactions } : m));
     setMessages((prev) => updateInList(prev));
     setExtraMessages((prev) => updateInList(prev));
+    setThreadMessage((prev) =>
+      prev && prev.id === messageId ? { ...prev, reactions } : prev
+    );
   };
 
   return (
@@ -490,6 +555,7 @@ export function CircleChat({
                       setThreadMessage((prev) => (prev?.id === msg.id ? null : msg))
                     }
                     aria-expanded={threadMessage?.id === msg.id}
+                    aria-controls="thread-panel"
                     aria-label={`Open thread${msg.replyCount ? ` (${msg.replyCount} ${msg.replyCount === 1 ? "reply" : "replies"})` : ""}`}
                   >
                     💬{" "}

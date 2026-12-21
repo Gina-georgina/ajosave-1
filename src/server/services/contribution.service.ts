@@ -1,8 +1,13 @@
 import logger from "@/lib/logger";
 import { query } from "@/lib/db";
-import { query } from "@/lib/db";
 import { randomUUID } from "crypto";
 import type { Contribution } from "@/types";
+
+/** Minimum share of the full contribution amount accepted as a partial payment. */
+export const MIN_PARTIAL_CONTRIBUTION_RATIO = 0.2;
+
+/** Status value used for contributions that were only partially paid. */
+export const PARTIAL_CONTRIBUTION_STATUS = "partial";
 
 /* eslint-disable local/no-query-interpolation --
  * getContributionsByCircleFiltered builds WHERE clauses from a code-controlled
@@ -23,6 +28,38 @@ export interface ContributionRow {
   currency?: string;
   /** Timestamp of the confirmed payment (may differ from createdAt). */
   paidAt?: string | null;
+  /** Amount actually paid so far (equals amountUsdc for full payments). */
+  amountPaidUsdc?: string;
+  /** Whether this contribution was paid partially. */
+  isPartial?: boolean;
+  /** Remaining balance still owed for this contribution (0 when fully paid). */
+  remainingBalanceUsdc?: string;
+}
+
+/** Result returned when recording a (possibly partial) contribution. */
+export interface PartialContributionResult {
+  contribution: Contribution;
+  /** Amount paid in this contribution. */
+  amountPaidUsdc: string;
+  /** Full amount expected for the cycle. */
+  fullAmountUsdc: string;
+  /** Remaining balance still owed (0 for full payments). */
+  remainingBalanceUsdc: string;
+  /** True when the payment is below the full amount. */
+  isPartial: boolean;
+  /** Status stored on the contribution row. */
+  status: string;
+}
+
+/** Aggregate partial-contribution balance for a member within a circle. */
+export interface PartialBalanceSummary {
+  memberId: string;
+  memberName: string;
+  cycleNumber: number;
+  fullAmountUsdc: string;
+  amountPaidUsdc: string;
+  remainingBalanceUsdc: string;
+  status: string;
 }
 
 /** Query filters accepted by `getContributionsByCircleFiltered`. */
@@ -86,6 +123,12 @@ export async function getContributionsByCircleFiltered(
        c.status              AS "status",
        c.created_at          AS "createdAt",
        c.paid_at             AS "paidAt",
+       COALESCE(c.amount_paid_usdc, c.amount_usdc) AS "amountPaidUsdc",
+       COALESCE(c.is_partial, false)               AS "isPartial",
+       GREATEST(
+         COALESCE(c.amount_usdc, 0) - COALESCE(c.amount_paid_usdc, c.amount_usdc, 0),
+         0
+       )::text                                     AS "remainingBalanceUsdc",
        COALESCE(c.contribution_currency, 'NGN') AS "currency",
        COALESCE(u.display_name, 'Unknown')     AS "memberName",
        m.id                  AS "memberId"
@@ -140,6 +183,12 @@ export async function getContributionsByCircle(
        c.amount_usdc      AS "amountUsdc",
        c.status           AS "status",
        c.created_at       AS "createdAt",
+       COALESCE(c.amount_paid_usdc, c.amount_usdc) AS "amountPaidUsdc",
+       COALESCE(c.is_partial, false)               AS "isPartial",
+       GREATEST(
+         COALESCE(c.amount_usdc, 0) - COALESCE(c.amount_paid_usdc, c.amount_usdc, 0),
+         0
+       )::text                                     AS "remainingBalanceUsdc",
        COALESCE(u.display_name, 'Unknown') AS "memberName",
        m.id               AS "memberId"
      FROM contributions c
@@ -185,7 +234,172 @@ export async function createContribution(
 }
 
 /**
+ * Record a contribution that may be partial.
+ *
+ * The full amount expected for the cycle is `fullAmountUsdc`. The member may
+ * pay less, but never below 20% of the full amount. When the paid amount is
+ * below the full amount the row is stored with `is_partial = true` and the
+ * remaining balance is returned so the UI can track and follow up on it.
+ *
+ * @throws Error when the paid amount is below the 20% minimum or above the full amount.
+ */
+export async function createPartialContribution(
+  circleId: string,
+  memberId: string,
+  cycleNumber: number,
+  fullAmountUsdc: string,
+  amountPaidUsdc: string,
+  paystackReference: string
+): Promise<PartialContributionResult> {
+  const full = Number(fullAmountUsdc);
+  const paid = Number(amountPaidUsdc);
+
+  if (!Number.isFinite(full) || full <= 0) {
+    throw new Error("Invalid full contribution amount");
+  }
+  if (!Number.isFinite(paid) || paid <= 0) {
+    throw new Error("Invalid contribution amount");
+  }
+
+  const minimum = full * MIN_PARTIAL_CONTRIBUTION_RATIO;
+  if (paid < minimum) {
+    throw new Error(
+      `Partial contribution must be at least ${Math.round(
+        MIN_PARTIAL_CONTRIBUTION_RATIO * 100
+      )}% of the full amount`
+    );
+  }
+  if (paid > full) {
+    throw new Error("Contribution amount cannot exceed the full amount");
+  }
+
+  const isPartial = paid < full;
+  const status = isPartial ? PARTIAL_CONTRIBUTION_STATUS : "pending";
+  const remaining = Math.max(full - paid, 0);
+
+  const { rows } = await query<Contribution>(
+    `INSERT INTO contributions (
+       id, circle_id, member_id, cycle_number, amount_usdc,
+       amount_paid_usdc, is_partial, status, paystack_reference, created_at
+     )
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+     ON CONFLICT (member_id, cycle_number) DO UPDATE
+       SET amount_paid_usdc   = EXCLUDED.amount_paid_usdc,
+           is_partial         = EXCLUDED.is_partial,
+           status             = EXCLUDED.status,
+           paystack_reference = EXCLUDED.paystack_reference
+     RETURNING id, circle_id as "circleId", member_id as "memberId",
+               cycle_number as "cycleNumber", amount_usdc as "amountUsdc",
+               status, tx_hash as "txHash", created_at as "createdAt"`,
+    [
+      randomUUID(),
+      circleId,
+      memberId,
+      cycleNumber,
+      fullAmountUsdc,
+      amountPaidUsdc,
+      isPartial,
+      status,
+      paystackReference,
+    ]
+  );
+
+  logger.info(
+    {
+      circleId,
+      memberId,
+      cycleNumber,
+      isPartial,
+      amountPaidUsdc,
+      remainingBalanceUsdc: remaining.toFixed(6),
+    },
+    "Recorded contribution"
+  );
+
+  return {
+    contribution: rows[0],
+    amountPaidUsdc,
+    fullAmountUsdc,
+    remainingBalanceUsdc: remaining.toFixed(6),
+    isPartial,
+    status,
+  };
+}
+
+/**
+ * Return the outstanding partial-contribution balance for a member in a cycle,
+ * or null when the member has no partial contribution on record.
+ */
+export async function getRemainingBalance(
+  circleId: string,
+  memberId: string,
+  cycleNumber: number
+): Promise<{
+  fullAmountUsdc: string;
+  amountPaidUsdc: string;
+  remainingBalanceUsdc: string;
+  isPartial: boolean;
+} | null> {
+  const { rows } = await query<{
+    fullAmountUsdc: string;
+    amountPaidUsdc: string;
+    remainingBalanceUsdc: string;
+    isPartial: boolean;
+  }>(
+    `SELECT
+       c.amount_usdc AS "fullAmountUsdc",
+       COALESCE(c.amount_paid_usdc, c.amount_usdc) AS "amountPaidUsdc",
+       GREATEST(
+         COALESCE(c.amount_usdc, 0) - COALESCE(c.amount_paid_usdc, c.amount_usdc, 0),
+         0
+       )::text AS "remainingBalanceUsdc",
+       COALESCE(c.is_partial, false) AS "isPartial"
+     FROM contributions c
+     WHERE c.circle_id = $1
+       AND c.member_id = $2
+       AND c.cycle_number = $3
+     LIMIT 1`,
+    [circleId, memberId, cycleNumber]
+  );
+
+  return rows[0] ?? null;
+}
+
+/**
+ * List all members with an outstanding partial-contribution balance in a circle.
+ * Used by the admin dashboard to surface balances that need follow-up.
+ */
+export async function getPartialContributionBalances(
+  circleId: string
+): Promise<PartialBalanceSummary[]> {
+  const { rows } = await query<PartialBalanceSummary>(
+    `SELECT
+       m.id AS "memberId",
+       COALESCE(u.display_name, 'Unknown') AS "memberName",
+       c.cycle_number AS "cycleNumber",
+       c.amount_usdc AS "fullAmountUsdc",
+       COALESCE(c.amount_paid_usdc, c.amount_usdc) AS "amountPaidUsdc",
+       GREATEST(
+         COALESCE(c.amount_usdc, 0) - COALESCE(c.amount_paid_usdc, c.amount_usdc, 0),
+         0
+       )::text AS "remainingBalanceUsdc",
+       c.status AS "status"
+     FROM contributions c
+     JOIN members m ON m.id = c.member_id
+     JOIN users u ON u.id = m.user_id
+     WHERE c.circle_id = $1
+       AND COALESCE(c.is_partial, false) = true
+       AND COALESCE(c.amount_paid_usdc, c.amount_usdc, 0) < COALESCE(c.amount_usdc, 0)
+     ORDER BY c.cycle_number DESC, u.display_name ASC`,
+    [circleId]
+  );
+
+  return rows;
+}
+
+/**
  * Return all members who have no confirmed contribution for the given cycle.
+=======
  * Used by the missed-contributions cron to mark defaulters.
  */
 export async function getMissedContributions(

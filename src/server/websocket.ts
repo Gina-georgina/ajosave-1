@@ -37,6 +37,13 @@ export interface WebSocketEvents {
     displayName: string;
     content: string;
     createdAt: string;
+    parentMessageId?: string | null;
+  };
+  "reaction:updated": {
+    messageId: string;
+    circleId: string;
+    counts: Record<string, number>;
+    timestamp: string;
   };
 }
 

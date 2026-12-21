@@ -13,7 +13,31 @@ const LazyCirclesTable = lazy(() => import("./CirclesTable").then((mod) => ({ de
 const LazyPayoutsTable = lazy(() => import("./PayoutsTable").then((mod) => ({ default: mod.PayoutsTable })));
 const LazyAnalyticsDashboard = lazy(() => import("./AnalyticsDashboard").then((mod) => ({ default: mod.AnalyticsDashboard })));
 
-type Tab = "circles" | "payouts" | "disputes" | "support" | "users" | "analytics";
+type Tab = "circles" | "payouts" | "disputes" | "support" | "users" | "analytics" | "early-exit" | "partials";
+
+interface EarlyExitRequestRow {
+  id: string;
+  circleId: string;
+  circleName?: string;
+  memberId: string;
+  memberName?: string;
+  reason?: string | null;
+  status: string;
+  expiresAt?: string | null;
+  createdAt: string;
+}
+
+interface PartialContributionRow {
+  id: string;
+  circleId: string;
+  circleName?: string;
+  memberId: string;
+  memberName?: string;
+  fullAmount: string;
+  paidAmount: string;
+  remainingBalance: string;
+  status: string;
+}
 
 interface PlatformStats {
   totalCircles: number;
@@ -40,6 +64,9 @@ export function AdminDashboard() {
   const [disputes, setDisputes] = useState<Dispute[]>([]);
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [tickets, setTickets] = useState<SupportTicketSlaRow[]>([]);
+  const [earlyExitRequests, setEarlyExitRequests] = useState<EarlyExitRequestRow[]>([]);
+  const [partialContributions, setPartialContributions] = useState<PartialContributionRow[]>([]);
+  const [actionPendingId, setActionPendingId] = useState<string | null>(null);
   const [userSearch, setUserSearch] = useState("");
   const [stats, setStats] = useState<PlatformStats | null>(null);
   const [loading, setLoading] = useState(true);
@@ -88,6 +115,36 @@ export function AdminDashboard() {
     const json = await res.json();
     if (!json.success) throw new Error(json.error);
     return json.data as AdminUser[];
+  }, []);
+
+  const fetchEarlyExitRequests = useCallback(async () => {
+    const res = await fetch("/api/admin/early-exit-requests");
+    const json = await res.json();
+    if (!json.success) throw new Error(json.error);
+    return json.data as EarlyExitRequestRow[];
+  }, []);
+
+  const fetchPartialContributions = useCallback(async () => {
+    const res = await fetch("/api/admin/partial-contributions");
+    const json = await res.json();
+    if (!json.success) throw new Error(json.error);
+    return json.data as PartialContributionRow[];
+  }, []);
+
+  const handleEarlyExitAction = useCallback(async (id: string, action: "approve" | "deny") => {
+    setActionPendingId(id);
+    try {
+      const res = await fetch(`/api/admin/early-exit-requests/${encodeURIComponent(id)}/${action}`, {
+        method: "POST",
+      });
+      const json = await res.json();
+      if (!json.success) throw new Error(json.error);
+      setEarlyExitRequests((prev) => prev.filter((r) => r.id !== id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update early exit request");
+    } finally {
+      setActionPendingId(null);
+    }
   }, []);
 
   useEffect(() => {
@@ -156,6 +213,32 @@ export function AdminDashboard() {
     onError: (err) => { setError(err.message); setLoading(false); },
   });
 
+  // Polling for early exit requests
+  const { isConnected: earlyExitConnected, error: earlyExitError } = usePolling({
+    fetchFn: fetchEarlyExitRequests,
+    interval: 10000,
+    enabled: tab === "early-exit",
+    onSuccess: (data) => {
+      setEarlyExitRequests(data);
+      setLastUpdate(new Date());
+      setLoading(false);
+    },
+    onError: (err) => { setError(err.message); setLoading(false); },
+  });
+
+  // Polling for partial contribution balances
+  const { isConnected: partialsConnected, error: partialsError } = usePolling({
+    fetchFn: fetchPartialContributions,
+    interval: 15000,
+    enabled: tab === "partials",
+    onSuccess: (data) => {
+      setPartialContributions(data);
+      setLastUpdate(new Date());
+      setLoading(false);
+    },
+    onError: (err) => { setError(err.message); setLoading(false); },
+  });
+
   // Load users when tab switches to users
   useEffect(() => {
     if (tab !== "users") return;
@@ -175,13 +258,17 @@ export function AdminDashboard() {
     tab === "circles" ? circlesConnected :
     tab === "payouts" ? payoutsConnected :
     tab === "disputes" ? disputesConnected :
-    tab === "support" ? supportConnected : true;
+    tab === "support" ? supportConnected :
+    tab === "early-exit" ? earlyExitConnected :
+    tab === "partials" ? partialsConnected : true;
 
   const currentError =
     tab === "circles" ? circlesError :
     tab === "payouts" ? payoutsError :
     tab === "disputes" ? disputesError :
-    tab === "support" ? supportError : null;
+    tab === "support" ? supportError :
+    tab === "early-exit" ? earlyExitError :
+    tab === "partials" ? partialsError : null;
 
   useEffect(() => {
     if (currentError) {
@@ -213,7 +300,7 @@ export function AdminDashboard() {
 
       <div className={styles.topBar}>
         <div className={styles.tabs} role="tablist" aria-label="Admin sections">
-          {(["circles", "payouts", "disputes", "support", "users", "analytics"] as Tab[]).map((t) => (
+          {(["circles", "payouts", "disputes", "support", "early-exit", "partials", "users", "analytics"] as Tab[]).map((t) => (
             <button
               key={t}
               className={styles.tab}
@@ -225,6 +312,8 @@ export function AdminDashboard() {
                t === "payouts" ? `Payouts (${payouts.length})` :
                t === "disputes" ? `Disputes (${disputes.length})` :
                t === "support" ? `Support (${tickets.filter((x) => x.slaStatus === "breached").length} breached)` :
+               t === "early-exit" ? `Early Exits (${earlyExitRequests.length})` :
+               t === "partials" ? `Partial Balances (${partialContributions.length})` :
                t === "users" ? "Users" :
                "Analytics"}
             </button>
@@ -262,6 +351,81 @@ export function AdminDashboard() {
           </Suspense>
         ) : tab === "disputes" ? (
           <DisputeList disputes={disputes} />
+        ) : tab === "early-exit" ? (
+          <div role="tabpanel" className={styles.tableContainer}>
+            <table className={styles.table}>
+              <thead>
+                <tr>
+                  <th>Circle</th>
+                  <th>Member</th>
+                  <th>Reason</th>
+                  <th>Requested</th>
+                  <th>Expires</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {earlyExitRequests.map((r) => (
+                  <tr key={r.id}>
+                    <td>{r.circleName ?? r.circleId}</td>
+                    <td>{r.memberName ?? r.memberId}</td>
+                    <td>{r.reason ?? "—"}</td>
+                    <td>{new Date(r.createdAt).toLocaleString()}</td>
+                    <td>{r.expiresAt ? new Date(r.expiresAt).toLocaleString() : "—"}</td>
+                    <td>
+                      <button
+                        type="button"
+                        disabled={actionPendingId === r.id}
+                        onClick={() => handleEarlyExitAction(r.id, "approve")}
+                      >
+                        Approve
+                      </button>{" "}
+                      <button
+                        type="button"
+                        disabled={actionPendingId === r.id}
+                        onClick={() => handleEarlyExitAction(r.id, "deny")}
+                      >
+                        Deny
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+                {earlyExitRequests.length === 0 && (
+                  <tr><td colSpan={6} style={{ textAlign: "center", color: "var(--color-text-secondary)" }}>No pending early exit requests.</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        ) : tab === "partials" ? (
+          <div role="tabpanel" className={styles.tableContainer}>
+            <table className={styles.table}>
+              <thead>
+                <tr>
+                  <th>Circle</th>
+                  <th>Member</th>
+                  <th>Full Amount</th>
+                  <th>Paid</th>
+                  <th>Remaining Balance</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {partialContributions.map((p) => (
+                  <tr key={p.id}>
+                    <td>{p.circleName ?? p.circleId}</td>
+                    <td>{p.memberName ?? p.memberId}</td>
+                    <td>{p.fullAmount}</td>
+                    <td>{p.paidAmount}</td>
+                    <td>{p.remainingBalance}</td>
+                    <td>{p.status}</td>
+                  </tr>
+                ))}
+                {partialContributions.length === 0 && (
+                  <tr><td colSpan={6} style={{ textAlign: "center", color: "var(--color-text-secondary)" }}>No partial contribution balances.</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         ) : tab === "support" ? (
           <div role="tabpanel" className={styles.tableContainer}>
             <table className={styles.table}>

@@ -14,6 +14,14 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
     },
   });
 
+  // Add passcode_hash column for private circles (hashed, never plaintext)
+  pgm.addColumn("circles", {
+    passcode_hash: {
+      type: "varchar(255)",
+      notNull: false,
+    },
+  });
+
   // Add index for circle_type
   pgm.createIndex("circles", "circle_type", {
     name: "idx_circles_type",
@@ -70,6 +78,9 @@ export async function down(pgm: MigrationBuilder): Promise<void> {
   pgm.dropIndex("circles", "circle_type", {
     name: "idx_circles_type",
   });
+
+  // Remove passcode_hash column
+  pgm.dropColumn("circles", "passcode_hash");
 
   // Remove circle_type column
   pgm.dropColumn("circles", "circle_type");

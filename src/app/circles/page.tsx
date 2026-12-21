@@ -6,6 +6,10 @@ import type { CircleFilters } from "@/types";
 import Link from "next/link";
 import styles from "./page.module.css";
 
+// Private circles are never shown in the public browse list; the API/service
+// query filters them out by default, and we also request only public circles.
+const PUBLIC_ONLY = { visibility: "public" } as const;
+
 export const metadata: Metadata = { title: "Browse Circles" };
 
 interface CirclesPageProps {
@@ -35,7 +39,8 @@ interface CirclesPageProps {
 export default async function CirclesPage({ searchParams }: CirclesPageProps) {
   const sp = await searchParams;
 
-  // Parse filter params from URL (all optional)
+  // Parse filter params from URL (all optional). Private circles are excluded
+  // from the public browse list regardless of any URL params.
   const filters: CircleFilters = {
     status: (sp.status as CircleFilters["status"]) || undefined,
     frequency: (sp.frequency as CircleFilters["frequency"]) || undefined,
@@ -43,6 +48,7 @@ export default async function CirclesPage({ searchParams }: CirclesPageProps) {
     maxAmount: sp.maxAmount ? parseInt(sp.maxAmount, 10) : undefined,
     maxMembers: sp.maxMembers ? parseInt(sp.maxMembers, 10) : undefined,
     search: sp.search || undefined,
+    ...PUBLIC_ONLY,
   };
 
   return (

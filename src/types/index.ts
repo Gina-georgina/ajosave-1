@@ -25,6 +25,12 @@ export interface Circle {
   contractId?: string; // deployed Soroban circle contract
   currentCycle: number; // 1-indexed
   nextPayoutAt?: Date;
+  /** Whether the circle is private (hidden from public browse, join requires passcode/invite). */
+  isPrivate?: boolean;
+  /** Hashed passcode for private circles — never exposed to clients. */
+  passcodeHash?: string;
+  /** Invite token for private circles (join via invite link). */
+  inviteToken?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -45,7 +51,7 @@ export interface Member {
 }
 
 // ─── Contribution ─────────────────────────────────────────────────────────────
-export type ContributionStatus = "pending" | "confirmed" | "missed";
+export type ContributionStatus = "pending" | "confirmed" | "missed" | "partial";
 
 export interface Contribution {
   id: string;
@@ -55,6 +61,45 @@ export interface Contribution {
   amountUsdc: string;
   status: ContributionStatus;
   txHash?: string;
+  /** Amount still owed when a partial contribution was made (in USDC). */
+  remainingBalanceUsdc?: string;
+  /** Whether this contribution was made as a partial payment. */
+  isPartial?: boolean;
+  createdAt: Date;
+}
+
+/** Minimum fraction of the full contribution accepted as a partial payment (20%). */
+export const MIN_PARTIAL_CONTRIBUTION_RATIO = 0.2;
+
+/** A tracked partial contribution with its outstanding balance. */
+export interface PartialContribution {
+  id: string;
+  circleId: string;
+  memberId: string;
+  cycleNumber: number;
+  fullAmountUsdc: string;
+  paidAmountUsdc: string;
+  remainingBalanceUsdc: string;
+  /** When the remaining balance is due. */
+  balanceDueAt?: Date;
+  status: "outstanding" | "settled";
+  createdAt: Date;
+}
+
+// ─── Early exit ───────────────────────────────────────────────────────────────
+export type EarlyExitRequestStatus = "pending" | "approved" | "denied" | "cancelled";
+
+export interface EarlyExitRequest {
+  id: string;
+  circleId: string;
+  memberId: string;
+  userId: string;
+  reason?: string;
+  status: EarlyExitRequestStatus;
+  /** Requests auto-cancel after 48 hours. */
+  expiresAt: Date;
+  reviewedBy?: string;
+  reviewedAt?: Date;
   createdAt: Date;
 }
 
@@ -71,8 +116,8 @@ export interface Payout {
 
 // ─── Chat ─────────────────────────────────────────────────────────────────────
 
-/** Allowed emoji reactions (at minimum the 4 required by issue #211). */
-export const ALLOWED_REACTIONS = ["👍", "❤️", "😂", "🙏"] as const;
+/** Allowed emoji reactions (at minimum the 4 required by issue #211, 5 for issue #564). */
+export const ALLOWED_REACTIONS = ["👍", "❤️", "😂", "🙏", "🎉"] as const;
 export type ReactionEmoji = (typeof ALLOWED_REACTIONS)[number];
 
 export interface MessageReaction {
@@ -126,6 +171,35 @@ export interface CircleFilters {
   maxAmount?: number;
   maxMembers?: number;
   search?: string;
+}
+
+// ─── Admin dashboard ──────────────────────────────────────────────────────────
+
+/** Row shown in the admin dashboard for pending early-exit requests. */
+export interface AdminEarlyExitRow {
+  requestId: string;
+  circleId: string;
+  circleName: string;
+  memberId: string;
+  displayName: string;
+  reason?: string;
+  status: EarlyExitRequestStatus;
+  expiresAt: Date;
+  createdAt: Date;
+}
+
+/** Row shown in the admin dashboard for outstanding partial contribution balances. */
+export interface AdminPartialBalanceRow {
+  contributionId: string;
+  circleId: string;
+  circleName: string;
+  memberId: string;
+  displayName: string;
+  cycleNumber: number;
+  fullAmountUsdc: string;
+  paidAmountUsdc: string;
+  remainingBalanceUsdc: string;
+  balanceDueAt?: Date;
 }
 
 // ─── API ──────────────────────────────────────────────────────────────────────

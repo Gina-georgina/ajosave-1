@@ -27,6 +27,10 @@ export function JoinCircleForm({ circle, token, inviteValid }: Props) {
   const [stellarPublicKey, setStellarPublicKey] = useState("");
   const [optimisticCount, setOptimisticCount] = useState(circle.memberCount ?? 0);
   const [hasUsdcTrustline, setHasUsdcTrustline] = useState<boolean | null>(null);
+  const [passcode, setPasscode] = useState("");
+
+  const isPrivate = circle.circleType === "private";
+  const requiresPasscode = isPrivate && !inviteValid;
 
   const { connectionState, publicKey, error: walletError, connect, disconnect } = useFreighterWallet();
 
@@ -72,8 +76,14 @@ export function JoinCircleForm({ circle, token, inviteValid }: Props) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setLoading(true);
     setError(null);
+
+    if (requiresPasscode && !passcode.trim()) {
+      setError("A passcode is required to join this private circle.");
+      return;
+    }
+
+    setLoading(true);
 
     // Optimistic updates: show joined state and increment member count immediately
     setOptimisticJoined(true);
@@ -83,9 +93,10 @@ export function JoinCircleForm({ circle, token, inviteValid }: Props) {
       const res = await fetch(`/api/circles/${circle.id}/join`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ 
+        body: JSON.stringify({
           stellarPublicKey,
-          token // We pass the token to the API so it can verify if it's a private circle
+          token, // We pass the token to the API so it can verify if it's a private circle
+          ...(requiresPasscode ? { passcode: passcode.trim() } : {}),
         }),
       });
 
@@ -147,6 +158,20 @@ export function JoinCircleForm({ circle, token, inviteValid }: Props) {
           hint="This is where your payouts will be sent. Make sure it's a valid Stellar address."
         />
 
+        {requiresPasscode && (
+          <Input
+            id="passcode"
+            type="password"
+            label="Circle Passcode"
+            placeholder="Enter the passcode shared by the circle creator"
+            required
+            value={passcode}
+            onChange={(e) => setPasscode(e.target.value)}
+            disabled={loading}
+            hint="This circle is private. Ask the creator for the passcode or an invite link."
+          />
+        )}
+
         <div className={styles.field} style={{ marginTop: "var(--space-2)" }}>
           {connectionState !== "not_installed" && (
             <ConnectWalletButton
@@ -188,7 +213,7 @@ export function JoinCircleForm({ circle, token, inviteValid }: Props) {
           loading={loading}
           disabled={loading || optimisticJoined}
         >
-          {optimisticJoined ? "Joined ✓" : circle.circleType === "private" && !inviteValid ? "Request to Join" : "Join Circle"}
+          {optimisticJoined ? "Joined ✓" : requiresPasscode ? "Join Private Circle" : "Join Circle"}
         </Button>
       </form>
     </div>

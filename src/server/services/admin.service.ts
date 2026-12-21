@@ -1,6 +1,12 @@
 import logger from "@/lib/logger";
 import { query, transaction } from "@/lib/db";
 import { decrypt, hmacIndex } from "@/lib/encryption";
+import {
+  approveEarlyExitRequest,
+  denyEarlyExitRequest,
+  listPendingEarlyExitRequests,
+  type EarlyExitRequestRow,
+} from "@/server/services/early-exit.service";
 import type { Circle, Member, Payout, ContributionStatus } from "@/types";
 
 export interface AdminCircleRow extends Circle {
@@ -420,4 +426,95 @@ export async function adminGetPayoutRecipientKey(
     recipientName: row.displayName,
     cycleNumber: row.cycleNumber,
   };
+}
+
+// ─── Admin: Early Exit Requests (#565) ────────────────────────────────────────
+
+/**
+ * List early-exit requests awaiting admin approval, optionally filtered by circle.
+ * Expired requests (older than 48h) are auto-cancelled before listing.
+ */
+export async function adminListPendingEarlyExitRequests(
+  circleId?: string
+): Promise<EarlyExitRequestRow[]> {
+  return listPendingEarlyExitRequests(circleId);
+}
+
+/**
+ * Admin approves a pending early-exit request. Delegates to early-exit.service,
+ * which processes the exit and applies the penalty.
+ */
+export async function adminApproveEarlyExitRequest(
+  requestId: string,
+  adminUserId: string
+): Promise<EarlyExitRequestRow> {
+  return approveEarlyExitRequest(requestId, adminUserId);
+}
+
+/**
+ * Admin denies a pending early-exit request. Delegates to early-exit.service,
+ * which returns the member to active status.
+ */
+export async function adminDenyEarlyExitRequest(
+  requestId: string,
+  adminUserId: string,
+  reason?: string
+): Promise<EarlyExitRequestRow> {
+  return denyEarlyExitRequest(requestId, adminUserId, reason);
+}
+
+// ─── Admin: Partial Contribution Balances (#566) ──────────────────────────────
+
+export interface PartialContributionBalanceRow {
+  memberId: string;
+  userId: string;
+  displayName: string;
+  circleId: string;
+  circleName: string;
+  cycleNumber: number;
+  fullAmountUsdc: string;
+  paidAmountUsdc: string;
+  balanceUsdc: string;
+  status: string;
+  dueAt: Date | null;
+}
+
+/**
+ * List outstanding partial contribution balances for the admin dashboard,
+ * optionally scoped to a single circle.
+ */
+export async function adminListPartialContributionBalances(
+  circleId?: string
+): Promise<PartialContributionBalanceRow[]> {
+  const values: unknown[] = [];
+  let circleFilter = "";
+  if (circleId) {
+    values.push(circleId);
+    circleFilter = `AND pc.circle_id = $${values.length}`;
+  }
+
+  const { rows } = await query<PartialContributionBalanceRow>(
+    `SELECT
+       pc.member_id AS "memberId",
+       m.user_id AS "userId",
+       u.display_name AS "displayName",
+       pc.circle_id AS "circleId",
+       c.name AS "circleName",
+       pc.cycle_number AS "cycleNumber",
+       pc.full_amount_usdc AS "fullAmountUsdc",
+       pc.paid_amount_usdc AS "paidAmountUsdc",
+       (pc.full_amount_usdc - pc.paid_amount_usdc)::text AS "balanceUsdc",
+       pc.status,
+       pc.due_at AS "dueAt"
+     FROM partial_contributions pc
+     JOIN members m ON m.id = pc.member_id
+     JOIN users u ON u.id = m.user_id
+     JOIN circles c ON c.id = pc.circle_id
+     WHERE pc.status IN ('partial', 'pending_balance')
+       ${circleFilter}
+     ORDER BY pc.due_at ASC NULLS LAST, pc.created_at ASC`,
+    values
+  );
+
+  return rows;
 }
